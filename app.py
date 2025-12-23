@@ -11,6 +11,30 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
+import shutil
+import sys
+
+# -----------------------------
+# DRIVER SETUP (CLOUD COMPATIBLE)
+# -----------------------------
+def get_driver():
+    options = Options()
+    options.add_argument("--headless")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1920,1080")
+    
+    # Check if running on Streamlit Cloud (Linux)
+    if sys.platform == "linux":
+        # Streamlit Cloud paths
+        options.binary_location = "/usr/bin/chromium"
+        # Often /usr/bin/chromedriver or just 'chromedriver' is in PATH
+        # We try to use the installed valid driver
+        return webdriver.Chrome(service=Service("/usr/bin/chromedriver"), options=options)
+    else:
+        # Local Windows/Mac
+        return webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
 
 # -----------------------------
 # PAGE CONFIG & ULTIMATE DARK THEME
@@ -184,14 +208,12 @@ def fetch_sitemap_products(main_sitemap_url):
 def scrape_urls(url_list):
     results = []
     
-    options = Options()
-    options.add_argument("--headless")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--window-size=1920,1080")
-    
-    service = Service(ChromeDriverManager().install())
-    driver = webdriver.Chrome(service=service, options=options)
+    # Use the robust cloud-ready driver
+    try:
+         driver = get_driver()
+    except Exception as e:
+         st.error(f"Driver Error: {e}")
+         return pd.DataFrame()
     
     try:
         prog = st.progress(0)
@@ -319,14 +341,11 @@ def search_live(query):
     # This function uses the website's internal search for deep lookups
     results = []
     
-    options = Options()
-    options.add_argument("--headless")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--window-size=1920,1080")
-    
-    service = Service(ChromeDriverManager().install())
-    driver = webdriver.Chrome(service=service, options=options)
+    try:
+        driver = get_driver()
+    except Exception as e:
+        st.error(f"Driver Init Error: {e}")
+        return pd.DataFrame()
     
     try:
         status = st.empty()
