@@ -209,11 +209,17 @@ def scrape_urls(url_list):
     results = []
     
     # Use the robust cloud-ready driver
-    try:
-         driver = get_driver()
-    except Exception as e:
-         st.error(f"Driver Error: {e}")
-         return pd.DataFrame()
+    driver = None
+    
+    def init_driver():
+        try:
+            return get_driver()
+        except Exception as e:
+            st.error(f"Driver Init Error: {e}")
+            return None
+
+    driver = init_driver()
+    if not driver: return pd.DataFrame()
     
     try:
         prog = st.progress(0)
@@ -227,15 +233,41 @@ def scrape_urls(url_list):
             
             status.markdown(f"**Extracting {i+1}/{total}**\n`{link.split('/')[-1]}`")
             
-            try:
-                driver.get(link)
+            # Retry logic for page load
+            max_retries = 2
+            success = False
+            
+            for attempt in range(max_retries + 1):
                 try:
-                    import selenium.webdriver.support.expected_conditions as EC
-                    from selenium.webdriver.support.ui import WebDriverWait
-                    WebDriverWait(driver, 3).until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
-                except:
-                    time.sleep(1.5)
+                    if driver is None:
+                        driver = init_driver()
+                        if not driver: break
+                    
+                    driver.get(link)
+                    
+                    # Wait for basic content
+                    try:
+                        import selenium.webdriver.support.expected_conditions as EC
+                        from selenium.webdriver.support.ui import WebDriverWait
+                        WebDriverWait(driver, 3).until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
+                    except:
+                        time.sleep(1) # Just wait a bit if timeout
+                    
+                    success = True
+                    break # Success!
+                except Exception as e:
+                    # If driver crashed, kill and restart
+                    try: 
+                        driver.quit()
+                    except: pass
+                    driver = None
+                    time.sleep(1)
+            
+            if not success:
+                # Skip this link if we couldn't load it after retries
+                continue
 
+            try:
                 # --- 1. Product Name ---
                 try: name = driver.find_element(By.CSS_SELECTOR, "h1, .product-shop-wrapper .mb-2").text
                 except: name = "N/A"
@@ -244,22 +276,18 @@ def scrape_urls(url_list):
                 try: price = driver.find_element(By.CSS_SELECTOR, ".price, .price-item--sale, .price-item").text
                 except: price = "N/A"
                 
-                # --- 3. Image (New) ---
+                # --- 3. Image ---
                 img_url = "N/A"
                 try:
-                    # Try finding the designated product image
                     imgs = driver.find_elements(By.CSS_SELECTOR, ".product-img-box img, .product-gallery__image img, .media--image img")
                     if imgs:
                         src = imgs[0].get_attribute("src")
                         if src:
-                            # Ensure it's not a tiny icon if possible
                             img_url = "https:" + src if src.startswith("//") else src
                     else:
-                        # Fallback: largest image on page? No, unsafe. Use OG tag
                          meta_img = driver.find_element(By.CSS_SELECTOR, "meta[property='og:image']")
                          if meta_img: img_url = meta_img.get_attribute("content")
-                except: 
-                    pass
+                except: pass
 
                 # --- 4. Brand Logic ---
                 brand = "Unknown"
@@ -289,23 +317,37 @@ def scrape_urls(url_list):
                              p_no_raw = el.text.replace("Part #", "").strip()
                          except: pass
 
-                    # INTELLIGENT SPLIT: "MAP79894 / FBH-10010LH"
                     if "/" in p_no_raw:
                         parts = p_no_raw.split("/")
-                        internal_sku = parts[0].strip() # The MAP... number
-                        manufacturer_part = parts[1].strip() # The FBH... number
+                        internal_sku = parts[0].strip() 
+                        manufacturer_part = parts[1].strip()
                     else:
-                        # Assume it's the SKU if it starts with MAP, else just Part No
                         if p_no_raw.startswith("MAP"):
                              internal_sku = p_no_raw
                         else:
                              manufacturer_part = p_no_raw
-                             
                 except: pass
+
+                # --- 6. Model / Compatibility (NEW) ---
+                models_found = []
+                try:
+                    # Look for the accordion buttons in the compatible vehicles section
+                    # Selector from investigation: #compatible_vehicles .accordion
+                    accordions = driver.find_elements(By.CSS_SELECTOR, "#compatible_vehicles .accordion, #compatible_vehicles button")
+                    for acc in accordions:
+                        txt = acc.text.strip()
+                        # Simple valid check: contains letters, isn't just "Year" etc
+                        if txt and len(txt) > 3 and txt not in models_found:
+                            models_found.append(txt)
+                except: pass
+                
+                model_str = ", ".join(models_found) if models_found else "N/A"
+
 
                 results.append({
                     "Image": img_url,
                     "Brand": brand,
+                    "Model": model_str,
                     "Price": price,
                     "OE #": oe_no,
                     "Internal SKU": internal_sku,
@@ -315,6 +357,7 @@ def scrape_urls(url_list):
                 })
 
             except Exception as e:
+                # If scraping logic fails, just document failure for this row or skip
                 continue
             
             prog.progress((i+1)/total)
@@ -326,11 +369,12 @@ def scrape_urls(url_list):
                         use_container_width=True
                     )
                 except AttributeError:
-                    # Fallback for older Streamlit
-                    table_spot.dataframe(pd.DataFrame(results).tail(3), use_container_width=True)
+                     table_spot.dataframe(pd.DataFrame(results).tail(3), use_container_width=True)
                 
     finally:
-        driver.quit()
+        if driver:
+            try: driver.quit()
+            except: pass
         
     return pd.DataFrame(results)
 
@@ -536,7 +580,7 @@ if not st.session_state.scraped_data.empty:
     
     # Show Image Preview in App
     # Updated columns list to match the new splitting logic
-    df_show = st.session_state.scraped_data[["Image", "Brand", "Price", "OE #", "Internal SKU", "Manufacturer Part #", "Product Name"]]
+    df_show = st.session_state.scraped_data[["Image", "Brand", "Model", "Price", "OE #", "Internal SKU", "Manufacturer Part #", "Product Name"]]
     
     try:
         st.dataframe(
@@ -564,7 +608,7 @@ if not st.session_state.scraped_data.empty:
         # Format: Taller rows for images
         cell_format = workbook.add_format({'align': 'center', 'valign': 'vcenter'})
         worksheet.set_column('A:A', 20, cell_format) # Image column width
-        worksheet.set_column('B:G', 22, cell_format) # Text columns width
+        worksheet.set_column('B:H', 22, cell_format) # Text columns width
         
         # Insert Images
         for idx, row in df_show.iterrows():
