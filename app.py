@@ -13,6 +13,8 @@ from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
 import shutil
 import sys
+from bs4 import BeautifulSoup
+import concurrent.futures
 
 # -----------------------------
 # DRIVER SETUP (CLOUD COMPATIBLE)
@@ -156,23 +158,31 @@ def rerun_app():
     elif hasattr(st, "experimental_rerun"): st.experimental_rerun()
 
 # -----------------------------
-# SITEMAP PARSER
+# SITEMAP PARSER (SELENIUM)
 # -----------------------------
 def fetch_sitemap_products(main_sitemap_url):
     product_urls = []
     
-    # 1. Get Main Sitemap
+    # Use Selenium because Requests is blocked (429/403)
+    driver = None
     try:
-        response = requests.get(main_sitemap_url, timeout=10)
-        if response.status_code != 200:
-            return []
+        driver = get_driver()
         
-        root = ET.fromstring(response.content)
-        ns = {'ns': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+        # 1. Get Main Sitemap
+        driver.get(main_sitemap_url)
+        time.sleep(3) # Wait for Cloudflare check if any
+        
+        # Extract raw XML using JS to avoid browser XML-viewer HTML clutter
+        # We use a simple fetch in the browser context which usually reuses auth cookies
+        xml_content = driver.execute_script("return (await (await fetch(location.href)).text());")
+        
+        # Clean namespaces for easier parsing
+        xml_content = re.sub(r' xmlns="[^"]+"', '', xml_content, count=1)
+        root = ET.fromstring(xml_content)
         
         child_sitemaps = []
-        for sitemap in root.findall('ns:sitemap', ns):
-            loc = sitemap.find('ns:loc', ns).text
+        for sitemap in root.findall('sitemap'):
+            loc = sitemap.find('loc').text
             if "products" in loc: 
                 child_sitemaps.append(loc)
         
@@ -183,14 +193,20 @@ def fetch_sitemap_products(main_sitemap_url):
         for i, child_url in enumerate(child_sitemaps):
             status.text(f"Reading sitemap {i+1}/{len(child_sitemaps)}: {child_url.split('/')[-1]}")
             try:
-                c_resp = requests.get(child_url, timeout=10)
-                c_root = ET.fromstring(c_resp.content)
-                for url_tag in c_root.findall('ns:url', ns):
-                    loc = url_tag.find('ns:loc', ns).text
+                # Navigate to child sitemap
+                driver.get(child_url)
+                # Fetch content
+                c_content = driver.execute_script("return (await (await fetch(location.href)).text());")
+                
+                c_content = re.sub(r' xmlns="[^"]+"', '', c_content, count=1)
+                c_root = ET.fromstring(c_content)
+                
+                for url_tag in c_root.findall('url'):
+                    loc = url_tag.find('loc').text
                     if "/products/" in loc:
                         product_urls.append(loc)
-            except:
-                continue
+            except Exception as e:
+                pass
             
             bar.progress((i + 1) / len(child_sitemaps))
             
@@ -199,21 +215,24 @@ def fetch_sitemap_products(main_sitemap_url):
         
     except Exception as e:
         st.error(f"Sitemap Error: {e}")
+    finally:
+        if driver: driver.quit()
         
     return product_urls
 
 # -----------------------------
-# BROWSER EXTRACTION
+# BROWSER EXTRACTION (ROBUST SELENIUM)
 # -----------------------------
 def scrape_urls(url_list):
     results = []
     
-    # Use the robust cloud-ready driver
     driver = None
     
     def init_driver():
         try:
-            return get_driver()
+             d = get_driver()
+             d.set_page_load_timeout(30)
+             return d
         except Exception as e:
             st.error(f"Driver Init Error: {e}")
             return None
@@ -233,7 +252,7 @@ def scrape_urls(url_list):
             
             status.markdown(f"**Extracting {i+1}/{total}**\n`{link.split('/')[-1]}`")
             
-            # Retry logic for page load
+            # Retry logic
             max_retries = 2
             success = False
             
@@ -245,27 +264,21 @@ def scrape_urls(url_list):
                     
                     driver.get(link)
                     
-                    # Wait for basic content
+                    # Enhanced Waiting
                     try:
-                        import selenium.webdriver.support.expected_conditions as EC
-                        from selenium.webdriver.support.ui import WebDriverWait
-                        WebDriverWait(driver, 3).until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
+                        WebDriverWait(driver, 5).until(EC.presence_of_element_located((By.TAG_NAME, "h1")))
                     except:
-                        time.sleep(1) # Just wait a bit if timeout
+                        time.sleep(1) 
                     
                     success = True
-                    break # Success!
+                    break 
                 except Exception as e:
-                    # If driver crashed, kill and restart
-                    try: 
-                        driver.quit()
+                    try: driver.quit()
                     except: pass
                     driver = None
                     time.sleep(1)
             
-            if not success:
-                # Skip this link if we couldn't load it after retries
-                continue
+            if not success: continue
 
             try:
                 # --- 1. Product Name ---
@@ -335,7 +348,8 @@ def scrape_urls(url_list):
                     # Selector from investigation: #compatible_vehicles .accordion
                     accordions = driver.find_elements(By.CSS_SELECTOR, "#compatible_vehicles .accordion, #compatible_vehicles button")
                     for acc in accordions:
-                        txt = acc.text.strip()
+                        # Use textContent because .text is empty if the element is not visible (e.g. tab not clicked)
+                        txt = acc.get_attribute("textContent").strip()
                         # Simple valid check: contains letters, isn't just "Year" etc
                         if txt and len(txt) > 3 and txt not in models_found:
                             models_found.append(txt)
@@ -355,6 +369,9 @@ def scrape_urls(url_list):
                     "Product Name": name,
                     "URL": link
                 })
+                
+                # REAL-TIME SAVE: Update global state so if stopped, data is kept
+                st.session_state.scraped_data = pd.DataFrame(results)
 
             except Exception as e:
                 # If scraping logic fails, just document failure for this row or skip
@@ -364,12 +381,12 @@ def scrape_urls(url_list):
             if i % 3 == 0:
                 try:
                     table_spot.dataframe(
-                        pd.DataFrame(results).tail(3), 
+                        st.session_state.scraped_data.tail(3), 
                         column_config={"Image": st.column_config.ImageColumn("Img", width="small")},
                         use_container_width=True
                     )
                 except AttributeError:
-                     table_spot.dataframe(pd.DataFrame(results).tail(3), use_container_width=True)
+                     table_spot.dataframe(st.session_state.scraped_data.tail(3), use_container_width=True)
                 
     finally:
         if driver:
@@ -559,6 +576,11 @@ else:
              # ALL Button
              if st.button(f"⚡ Download ALL ({len(filtered_links)})"):
                 st.session_state.is_scraping = True
+                
+                # Show STOP button
+                stop_ph = st.empty()
+                stop_ph.error("To STOP and save partial data, click the 'Stop' button in top-right or reload page. Data is saved automatically.")
+                
                 target_list = filtered_links # All
                 with st.spinner(f"Downloading ALL {len(filtered_links)} items... This may take a while!"):
                     df = scrape_urls(target_list)
@@ -568,6 +590,7 @@ else:
 
         with c3:
              if st.button("🔄 Start Over"):
+                 st.session_state.is_scraping = False # Reset flag just in case
                  st.session_state.product_links = []
                  st.session_state.brand_counts = {}
                  st.session_state.scraped_data = pd.DataFrame()
