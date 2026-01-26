@@ -13,7 +13,8 @@ from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
 import shutil
 import sys
-from bs4 import BeautifulSoup
+# BeautifulSoup (bs4) removed from top-level imports because it isn't used during import time.
+# If you need to use BeautifulSoup later, add 'beautifulsoup4' to `requirements.txt` and import it inside the function that needs it.
 import concurrent.futures
 
 # -----------------------------
